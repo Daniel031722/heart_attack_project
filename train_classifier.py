@@ -1,109 +1,95 @@
-import pandas as pd
+import os
 import numpy as np
+import pandas as pd
 import xgboost as xgb
-from sklearn.metrics import classification_report, accuracy_score
+from sklearn.metrics import roc_auc_score, accuracy_score, classification_report, confusion_matrix
+from sklearn.preprocessing import StandardScaler
 
-FEATURES = "train_features.csv"
-LABELS = "rfmid_predictions.csv"
-MODEL = "xgb_model.json"
+# =========================================
+# ⭐ CONFIGURATION
+# =========================================
+FEATURES_CSV = "vascular_features_unet.csv"
+OUT_MODEL = "xgb_model.json"
+OUT_REPORT = "xgb_testing_report.txt"
 
-# ----------------------------------
-# LOAD FEATURES
-# ----------------------------------
-df = pd.read_csv(FEATURES)
-print("Feature samples:", len(df))
+def main():
+    print("--- Loading Extracted Features ---")
+    df = pd.read_csv(FEATURES_CSV)
+    
+    # Load original labels directly to prevent ID overlap
+    train_labels = pd.read_csv("a. RFMiD_Training_Labels.csv")
+    val_labels = pd.read_csv("b. RFMiD_Validation_Labels.csv")
+    test_labels = pd.read_csv("c. RFMiD_Testing_Labels.csv")
+    
+    # Helper function to safely match the exact label
+    def get_correct_label(row):
+        # Extract the pure number (e.g., "1.png" -> 1)
+        idx = int(str(row['filename']).replace('.png', '').replace('.jpg', ''))
+        split = row['dataset_split']
+        
+        try:
+            if split == 'Training_Set':
+                return train_labels[train_labels['ID'] == idx]['Disease_Risk'].values[0]
+            elif split == 'Validation_Set':
+                return val_labels[val_labels['ID'] == idx]['Disease_Risk'].values[0]
+            elif split == 'Testing_Set':
+                return test_labels[test_labels['ID'] == idx]['Disease_Risk'].values[0]
+        except IndexError:
+            pass
+        return np.nan
 
+    # Apply the matching logic
+    df['label'] = df.apply(get_correct_label, axis=1)
+    df = df.dropna(subset=['label'])
+    df['label'] = df['label'].astype(int)
 
-# ----------------------------------
-# LOAD LABELS
-# ----------------------------------
-lab = pd.read_csv(LABELS)
+    # Split Data Safely
+    train_df = df[df['dataset_split'] == 'Training_Set']
+    val_df = df[df['dataset_split'] == 'Validation_Set']
+    test_df = df[df['dataset_split'] == 'Testing_Set']
+    
+    print(f"Corrected Sizes -> Train: {len(train_df)} | Val: {len(val_df)} | Test: {len(test_df)}")
 
-lab = lab.rename(columns={
-    "Image_Name": "filename",
-    "Predicted_Class": "label_text"
-})
+    # Prepare Feature Matrices
+    feat_cols = [c for c in df.columns if c not in ('filename', 'dataset_split', 'label')]
+    X_train, y_train = train_df[feat_cols].fillna(0).values, train_df['label'].values
+    X_val, y_val = val_df[feat_cols].fillna(0).values, val_df['label'].values
+    X_test, y_test = test_df[feat_cols].fillna(0).values, test_df['label'].values
 
-CLASS_MAP = {
-    "heart attack": 0,
-    "mild disease": 1,
-    "moderate disease": 2,
-    "severe disease": 3
-}
+    # Standardize scale
+    scaler = StandardScaler()
+    X_train_s = scaler.fit_transform(X_train)
+    X_val_s = scaler.transform(X_val)
+    X_test_s = scaler.transform(X_test)
 
-lab["label"] = lab["label_text"].str.lower().map(CLASS_MAP)
+    # Train XGBoost
+    print("\n--- Training XGBoost Classifier ---")
+    dtrain = xgb.DMatrix(X_train_s, label=y_train, feature_names=feat_cols)
+    dval = xgb.DMatrix(X_val_s, label=y_val, feature_names=feat_cols)
+    dtest = xgb.DMatrix(X_test_s, label=y_test, feature_names=feat_cols)
+    
+    scale_pos_weight = (np.sum(y_train == 0) / np.sum(y_train == 1)) if np.sum(y_train == 1) > 0 else 1.0
+    
+    params = {
+        "objective": "binary:logistic", "eval_metric": "auc", 
+        "eta": 0.05, "max_depth": 4, "seed": 42, "scale_pos_weight": scale_pos_weight
+    }
+    
+    bst = xgb.train(params, dtrain, num_boost_round=500, evals=[(dval, "val")], early_stopping_rounds=25, verbose_eval=False)
+    bst.save_model(OUT_MODEL)
 
-# keep only needed columns
-lab = lab[["filename", "label"]]
+    # Final Evaluation
+    print("\n--- Evaluating on Official Testing Set ---")
+    probs = bst.predict(dtest)
+    preds = (probs >= 0.5).astype(int)
+    
+    acc = accuracy_score(y_test, preds)
+    auc = roc_auc_score(y_test, probs)
+    cm = confusion_matrix(y_test, preds)
 
-# 🔥 IMPORTANT FIXES
-lab["filename"] = lab["filename"].astype(str)
-lab = lab.drop_duplicates("filename")   # remove repeated labels
-lab = lab.dropna(subset=["label"])      # remove missing mappings
+    print(f"✅ FINAL TESTING ACCURACY: {acc:.4f} ({(acc*100):.2f}%)")
+    print(f"✅ FINAL TESTING AUC:      {auc:.4f}")
+    print("\nConfusion Matrix:\n", cm)
 
-print("Unique labels:", len(lab))
-
-
-# ----------------------------------
-# MERGE
-# ----------------------------------
-df["filename"] = df["filename"].astype(str)
-
-# left merge → then remove missing
-df = df.merge(lab, on="filename", how="left")
-df = df.dropna(subset=["label"])
-
-print("After merge:", len(df))
-
-
-# ----------------------------------
-# PREPARE DATA
-# ----------------------------------
-feat_cols = [c for c in df.columns if c not in ("filename", "label")]
-
-X = df[feat_cols].fillna(0).values
-y = df["label"].astype(int).values
-
-
-# ----------------------------------
-# BUILD MATRIX
-# ----------------------------------
-dtrain = xgb.DMatrix(X, label=y, feature_names=feat_cols)
-
-params = {
-    "objective": "multi:softprob",
-    "num_class": 4,
-    "eval_metric": "mlogloss",
-    "eta": 0.05,
-    "max_depth": 4,
-    "seed": 42,
-}
-
-
-# ----------------------------------
-# TRAIN
-# ----------------------------------
-print("Training XGBoost...")
-
-model = xgb.train(
-    params,
-    dtrain,
-    num_boost_round=300,
-)
-
-
-# ----------------------------------
-# TRAIN PERFORMANCE
-# ----------------------------------
-pred = model.predict(dtrain)
-pred_class = np.argmax(pred, axis=1)
-
-print("\nTrain Accuracy:", accuracy_score(y, pred_class))
-print(classification_report(y, pred_class))
-
-
-# ----------------------------------
-# SAVE
-# ----------------------------------
-model.save_model(MODEL)
-print("\nModel saved →", MODEL)
+if __name__ == "__main__":
+    main()

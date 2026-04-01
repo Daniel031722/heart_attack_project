@@ -1,0 +1,17 @@
+Testing Accuracy: 0.6937
+Testing AUC: 0.6835
+
+Confusion matrix:
+[[ 212  146]
+ [ 442 1120]]
+
+Classification report:
+              precision    recall  f1-score   support
+
+           0     0.3242    0.5922    0.4190       358
+           1     0.8847    0.7170    0.7921      1562
+
+    accuracy                         0.6937      1920
+   macro avg     0.6044    0.6546    0.6055      1920
+weighted avg     0.7802    0.6937    0.7225      1920
+
